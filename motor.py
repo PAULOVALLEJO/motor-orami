@@ -749,6 +749,11 @@ CARGOS_MANUALES = [
     ("BPT8LGJ9P4", 16, 11, 2026, 15000.00),
     ("D59UHFW9P4", 16, 11, 2026, 15000.00),
     ("ZAPFXG2AP4", 17, 11, 2026,   783.14),
+    # 1-dic-2026: el reintento acumulado de 12,048.33 paso al SEPTIMO intento
+    # (YD6WPJE9P4). Los otros seis del mismo monto y dia son "Error" = el MISMO cobro,
+    # no se capturan: XTY9WJ2AP4 / HV72PJJ9P4 / EDGYJLA9P4 / J95RVJ2AP4 / QJXEKHS9P4 /
+    # QVWLMJE9P4. Tampoco DC9TKLA9P4 (1,506.04, Error).
+    ("YD6WPJE9P4",  1, 12, 2026, 12048.33),
     # OJO (16-nov): CINCO cobros con estado "Error" que NO se capturan porque nunca
     # salieron del saldo:
     #   15-nov UC99XEN9P4 15,000.00 / 65ST8E29P4 15,028.97 / KT8PAJA9P4 1,878.62
