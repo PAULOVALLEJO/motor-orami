@@ -126,6 +126,44 @@ def ya_archivado(doc_id, orden=None, solo_por_id=False):
 # (50,000 lecturas / 20,000 escrituras al dia) y la app se queda SIN DATOS hasta la medianoche.
 # Ahora se guarda la huella (sha1) de cada adjunto ya procesado: volver a ver el mismo archivo
 # cuesta cero. Si ORAMI manda un archivo CORREGIDO la huella cambia y si se procesa.
+# ---------- Registro de recibos de ORAMI ya usados para sellar ----------
+# Cada renglon de ORAMI puede confirmar UN solo cargo de Facebook. La verificacion de
+# "ya se uso" miraba los recibos fb- VIVOS, pero el cierre mensual los ARCHIVA y los borra
+# de la coleccion: entonces el recibo parecia libre y podia volver a sellar otro cargo.
+# Paso el 1-dic-2026: el recibo 1870727032326 ya habia sellado fb-BPT8LGJ9P4; al cerrar
+# noviembre ese doc se archivo y el mismo recibo sello ADEMAS fb-D59UHFW9P4, dando por
+# confirmado un cargo que ORAMI nunca reporto. El saldo no cambia (sellar no mueve dinero)
+# pero la app mentia sobre lo que ORAMI habia confirmado. Este registro sobrevive al cierre.
+SELLOS_USADOS = []
+
+def cargar_sellos_usados():
+    global SELLOS_USADOS
+    try:
+        s = db.collection("config").document("sellos").get()
+        if s.exists:
+            SELLOS_USADOS = list(s.to_dict().get("recibos", []) or [])
+            return
+        # Primera vez: se siembra con lo que ya esta sellado en los movimientos vivos.
+        usados = []
+        for d in db.collection("movimientos").where("origen","==","facebook").stream():
+            r = str((d.to_dict() or {}).get("reciboOrami","")).strip()
+            if r and r not in usados: usados.append(r)
+        SELLOS_USADOS = usados
+        db.collection("config").document("sellos").set({"recibos": SELLOS_USADOS})
+        log("registro de sellos sembrado con %d recibos" % len(SELLOS_USADOS))
+    except Exception as e:
+        log("no se pudieron cargar los sellos usados:", e)
+
+def registrar_sello(recibo):
+    global SELLOS_USADOS
+    r = str(recibo or "").strip()
+    if not r or r in SELLOS_USADOS: return
+    SELLOS_USADOS = (SELLOS_USADOS + [r])[-500:]
+    try:
+        db.collection("config").document("sellos").set({"recibos": SELLOS_USADOS})
+    except Exception as e:
+        log("no se pudo registrar el sello:", e)
+
 PROCESADOS = []   # huellas en orden de llegada; se conservan las ultimas 40
 
 # Reportes que hay que VOLVER a leer una vez, aunque su huella ya este registrada: se
@@ -810,6 +848,7 @@ def casar_facebook(desc, monto, base, recibo):
         if snap.to_dict().get("confirmadoOrami"):
             return "ya"   # ya estaba confirmado por ORAMI -> nada nuevo (no notificar)
         ref_doc.update({"estado":"verificada","reciboOrami":recibo,"confirmadoOrami":True})
+        registrar_sello(recibo)
         log("cargo Facebook confirmado por ORAMI (ref %s):"%rid, recibo)
         return "nueva"
     else:
@@ -863,7 +902,11 @@ def casar_facebook_por_monto(monto, serial, recibo_orami):
         fbs = _fb_docs()
     except Exception as e:
         log("query recibos fb fallo:", e); return False
-    # idempotencia: si un recibo fb ya fue sellado con este recibo de ORAMI, ya se caso
+    # idempotencia: un recibo de ORAMI confirma UN solo cargo. Se revisa el registro
+    # persistente ANTES que los docs vivos, porque el cierre mensual archiva (y borra) los
+    # ya sellados y sin el registro el recibo volveria a parecer libre.
+    if str(recibo_orami).strip() in SELLOS_USADOS:
+        return "ya"
     for m, _ref in fbs:
         if str(m.get("reciboOrami","")) == str(recibo_orami):
             return "ya"
@@ -878,6 +921,7 @@ def casar_facebook_por_monto(monto, serial, recibo_orami):
     sello = {"estado":"verificada","confirmadoOrami":True,"reciboOrami":str(recibo_orami)}
     ref.update(sello)
     m.update(sello)   # el cache queda al dia: este recibo ya no se puede casar otra vez
+    registrar_sello(recibo_orami)
     log("cargo Facebook (sin ref) confirmado por ORAMI (monto+fecha):", monto, "recibo", recibo_orami)
     return "nueva"
 
@@ -905,6 +949,28 @@ BORRAR_MAL_CREADOS = [
     # con el importe en la columna de CARGOS y entro restando en vez de sumando.
     "mov-063239016255",
 ]
+
+# Sellos FALSOS que hay que deshacer: el cargo vuelve a "pendiente" porque ORAMI en
+# realidad nunca lo reporto. Idempotente: solo actua si el doc trae ese recibo.
+DESELLAR = {                              # fb-<ref> : recibo que NO le correspondia
+    # 1870727032326 ya habia confirmado fb-BPT8LGJ9P4. Al archivarse ese doc en el cierre
+    # de noviembre, el mismo recibo volvio a sellar fb-D59UHFW9P4, que ORAMI nunca reporto.
+    "fb-D59UHFW9P4": "1870727032326",
+}
+
+def deshacer_sellos_falsos():
+    for doc_id, rec in DESELLAR.items():
+        try:
+            ref = db.collection("movimientos").document(doc_id)
+            snap = ref.get()
+            if not snap.exists: continue
+            if str((snap.to_dict() or {}).get("reciboOrami","")).strip() != rec: continue
+            ref.update({"estado": "pendiente",
+                        "reciboOrami": firestore.DELETE_FIELD,
+                        "confirmadoOrami": firestore.DELETE_FIELD})
+            log("sello falso deshecho:", doc_id, "(recibo", rec + " era de otro cargo)")
+        except Exception as e:
+            log("no se pudo deshacer el sello de", doc_id, ":", e)
 
 def borrar_mal_creados():
     for doc_id in BORRAR_MAL_CREADOS:
@@ -1156,6 +1222,7 @@ def main():
     cargar_archivados()   # ids de meses cerrados: jamas se re-crean
     cargar_corte()        # fecha de corte: nada anterior al mes en curso se re-crea
     cargar_procesados()   # huellas de reportes ya procesados: no se reprocesan (cuota)
+    cargar_sellos_usados()   # recibos de ORAMI ya usados: no pueden sellar dos cargos
     try:
         sembrar_cargos_manuales()   # cargos tomados del administrador de Meta (idempotente)
     except Exception as e:
@@ -1168,6 +1235,10 @@ def main():
         borrar_mal_creados()           # quita movimientos creados con el tipo equivocado
     except Exception as e:
         log("borrado de mal creados fallo:", e)
+    try:
+        deshacer_sellos_falsos()       # regresa a pendiente lo que ORAMI nunca confirmo
+    except Exception as e:
+        log("deshacer sellos falsos fallo:", e)
     try:
         aplicar_ajuste_saldo()         # empata el saldo con ORAMI (una sola vez)
     except Exception as e:
